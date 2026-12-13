@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MeshCore Low Power Firmware - Flasher</title>
+<style>
+  :root { color-scheme: light dark; --ink:#17201B; --mute:#4E5A52; --line:#D9DDD6; --bg:#F4F5F2; --card:#fff; --field:#B9C0B5;
+    --head:#17201B; --term:#17201B; --barbg:#E3E7E0; --warnbg:#FFF4E0; --warnline:#E8C17A; --link:#CFE8C2; --ok:#2F7D32; --warn:#9A5B00; --err:#B3261E; }
+  @media (prefers-color-scheme: dark) {
+    :root { --ink:#E4E9E2; --mute:#A3AEA6; --line:#2E3832; --bg:#101412; --card:#18201B; --field:#4A564E;
+      --head:#0A0D0B; --term:#0A0D0B; --barbg:#2E3832; --warnbg:#3A2C12; --warnline:#7A5A1E; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font: 14px/1.45 Inter, system-ui, sans-serif; }
+  header { background: var(--head); color: #F4F5F2; }
+  .wrap { max-width: 1000px; margin: 0 auto; padding: 0 20px; }
+  header .wrap { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between; padding-top: 12px; padding-bottom: 12px; }
+  header b { font-size: 17px; }
+  header a { color: var(--link); margin-left: 18px; font-size: 14px; }
+  main { display: flex; flex-direction: column; gap: 12px; padding-top: 16px; padding-bottom: 60px; }
+  section { background: var(--card); min-width: 0; border: 1px solid var(--line); border-radius: 12px; padding: 16px; display: flex; flex-direction: column; gap: 10px; }
+  .step { font-size: 12px; font-weight: 600; letter-spacing: .08em; text-transform: uppercase; color: var(--mute); }
+  h1, h2 { margin: 0; font-size: 20px; }
+  .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+  .between { justify-content: space-between; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; }
+  button, .pill { min-height: 36px; padding: 0 14px; border-radius: 10px; border: 1px solid var(--field); background: var(--card); color: var(--ink); font: inherit; cursor: pointer; text-align: left; max-width: 100%; overflow-wrap: anywhere; }
+  .pill[aria-pressed="true"] { background: var(--ink); border-color: var(--ink); color: var(--card); }
+  .primary { background: var(--ink); color: var(--card); border: 0; font-weight: 600; }
+  .go { background: var(--ok); color: #fff; border: 0; font-weight: 700; font-size: 16px; }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  .note { background: var(--bg); border-radius: 10px; padding: 10px 14px; font-size: 14px; }
+  .warn { background: var(--warnbg); border: 1px solid var(--warnline); }
+  .facts { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 10px; }
+  .facts div { background: var(--bg); border-radius: 10px; padding: 10px 14px; }
+  .facts small { display: block; color: var(--mute); font-size: 12px; }
+  label { display: flex; flex-direction: column; gap: 6px; font-weight: 600; min-width: 0; max-width: 100%; }
+  input, select { min-height: 36px; max-width: 100%; padding: 0 12px; border: 1px solid var(--field); border-radius: 10px; font: inherit; font-weight: 400; background: var(--card); color: var(--ink); }
+  /* A file input keeps its button at the top of a min-height box, so pad it to the same height instead. */
+  input[type=file] { min-height: 0; padding: 5px 12px; }
+  /* Finger-sized targets on touch screens. */
+  @media (pointer: coarse) {
+    button, .pill, input, select { min-height: 44px; }
+    input[type=file] { padding: 9px 12px; }
+  }
+  .bar { height: 10px; background: var(--barbg); border-radius: 99px; overflow: hidden; }
+  .bar div { height: 100%; width: 0; background: var(--ok); transition: width .2s; }
+  pre { margin: 0; background: var(--term); color: var(--link); border-radius: 10px; padding: 12px 14px; font: 13px/1.45 ui-monospace, Menlo, monospace; white-space: pre-wrap; max-height: 320px; overflow: auto; min-height: 90px; }
+  .hidden { display: none !important; }
+  .mute { color: var(--mute); font-weight: 400; }
+</style>
+</head>
+<body>
+<header><div class="wrap">
+  <b>MeshCore Low Power Firmware · Flasher</b>
+  <nav><a href="https://github.com/dt267/MeshCore-Low-Power-Firmware">GitHub</a><a href="https://github.com/dt267/MeshCore-Low-Power-Firmware/releases">Releases</a><a href="https://github.com/dt267/MeshCore-Low-Power-Firmware#installation">Manual install</a></nav>
+</div></header>
+
+<main class="wrap">
+  <div id="noSerial" class="note warn hidden">This browser has no Web Serial. Use Chrome, Edge or Firefox 151+ on desktop, or Chrome on Android. Otherwise see <a href="https://github.com/dt267/MeshCore-Low-Power-Firmware#installation">manual install</a>.</div>
+
+  <section>
+    <div><div class="step">Step 1</div><h1>Choose board and firmware</h1></div>
+    <div><b>Board</b></div>
+    <div id="boards" class="grid"></div>
+    <div><b>Firmware</b></div>
+    <div id="roles" class="row"></div>
+    <div id="relInfo" class="mute">Loading the releases…</div>
+    <label id="relRow" class="hidden">Version <select id="relSel"></select></label>
+    <div id="espOpts" class="row" style="gap:24px; align-items:flex-start">
+      <div id="modeBox"><b>Install mode</b><div id="modes" class="row" style="margin-top:6px"></div></div>
+      <label>Or use your own file <input id="ownFile" type="file" accept=".bin,.zip"><span id="ownInfo" class="mute" style="font-size:13px"></span></label>
+    </div>
+    <div id="modeNote" class="note"></div>
+  </section>
+
+  <section>
+    <div class="row between">
+      <div><div class="step">Step 2</div><h2>Connect your device</h2></div>
+      <button id="connectBtn" class="primary">Connect</button>
+    </div>
+    <p id="connectHint" class="mute" style="margin:0"></p>
+    <div id="facts" class="facts hidden">
+      <div><small>Chip</small><span id="fChip"></span></div>
+      <div><small>Flash size</small><span id="fFlash"></span></div>
+      <div><small>Firmware at 0x10000</small><span id="fApp"></span></div>
+    </div>
+  </section>
+
+  <section id="netSec">
+    <div><div class="step" id="netStep">Step 3 · Full install only</div><h2>LoRa network</h2></div>
+    <p class="mute" style="margin:0">Applied automatically after install. Leave on "Keep firmware defaults" to skip.</p>
+    <div class="row" style="gap:16px; align-items:flex-end">
+      <label>Preset <select id="preset"></select></label>
+      <label>Frequency (MHz) <input id="freq" inputmode="decimal" size="9"></label>
+      <label>Bandwidth (kHz) <input id="bw" inputmode="decimal" size="6"></label>
+      <label>Spreading factor <input id="sf" inputmode="numeric" size="4"></label>
+      <label>Coding rate <input id="cr" inputmode="numeric" size="4"></label>
+      <label>Path hash size <select id="hash"><option value="0">Keep</option><option value="1">1 byte</option><option value="2">2 bytes</option><option value="3">3 bytes</option></select></label>
+    </div>
+  </section>
+
+  <section>
+    <div class="row between">
+      <div><div class="step" id="installStep">Step 4</div><h2>Install</h2></div>
+      <button id="installBtn" class="go" disabled>Install</button>
+    </div>
+    <div class="bar"><div id="bar"></div></div>
+    <div id="blRow" class="row hidden"><button id="blBtn" class="primary">Pick the bootloader port</button></div>
+    <div id="retryRow" class="row hidden"><button id="retryBtn" class="primary">Reconnect and apply settings</button><span class="mute">Press RESET on the device first.</span></div>
+    <pre id="log">Ready.</pre>
+  </section>
+
+  <p class="mute" style="margin:0; font-size:13px">Release files are fetched from GitHub when you install. Your own files never leave your computer.</p>
+</main>
+<script type="module" src="app.js"></script>
+</body>
+</html>
