@@ -65,6 +65,8 @@ async function loadReleases() {
 }
 
 const boardInfo = (b) => BOARDS[b] || { name: b.replace(/_/g, " "), chip: null };
+// serve.py proxies /fw locally; the hosted page goes through the Cloudflare Worker (worker.js).
+const PROXY = location.hostname === "localhost" ? "" : "https://lpf-flasher.77-aeries-mosaic.workers.dev";
 const NRF_VIDS = [0x239A, 0x2886];
 const isNrf = (b) => boardInfo(b).chip === "nRF52840" || (st.release?.assets || []).some((a) => a.board === b && a.ext === "uf2");
 function boardMatches(b) {
@@ -312,7 +314,7 @@ async function disconnect(quiet) {
 
 async function fetchAsset(a) {
   log(`Downloading ${a.name}…`);
-  const r = await fetch(`/fw/${encodeURIComponent(st.release.tag)}/${encodeURIComponent(a.name)}`);
+  const r = await fetch(`${PROXY}/fw/${encodeURIComponent(st.release.tag)}/${encodeURIComponent(a.name)}`);
   if (!r.ok) throw new Error(`Download failed: HTTP ${r.status}`);
   return new Uint8Array(await r.arrayBuffer());
 }
