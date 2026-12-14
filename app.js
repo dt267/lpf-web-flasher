@@ -133,6 +133,7 @@ function render() {
   $("installStep").textContent = nrf || full ? "Step 4" : "Step 3";
 
   const asset = pickAsset();
+  $("modeNote").classList.toggle("warn", ownFileClash());
   if (nrf) {
     const uf2 = (st.release?.assets || []).find((a) => a.board === st.board && roleKey(a) === st.role && a.ext === "uf2");
     $("modeNote").style.whiteSpace = "normal";
@@ -166,7 +167,7 @@ function ownFileClash() {
 function clashText() {
   if (!ownFileClash()) return "";
   if (st.ownFile.zip !== nrfTarget()) return st.ownFile.zip ? "A .zip DFU package is for nRF52 boards only." : "nRF52 boards take a .zip DFU package, not a .bin.";
-  return "Full install needs a merged image: pick one, or choose Update.";
+  return "Full install cannot use this file: it is app only, with no bootloader or partition table. Choose Update, or pick a _merged.bin file.";
 }
 
 function pickAsset() {
@@ -218,10 +219,11 @@ function appDesc(buf) {
 const CHIP_IDS = { 0: "ESP32", 2: "ESP32-S2", 5: "ESP32-C3", 9: "ESP32-S3", 12: "ESP32-C2", 13: "ESP32-C6", 16: "ESP32-H2" };
 const FW_TYPES = { c: "Companion", r: "Repeater", o: "Room server", s: "Sensor" };
 
-// The fork's builds set the app version to "<hash>:<type letter>:<variant>" (CMakeLists.txt PROJECT_VER).
+// App version "<hash>:<type letter>:<variant>", set by the firmware's CMakeLists.txt (PROJECT_VER).
+const LPF_VER = /^[0-9a-f]{8}:([cros]):(.+)$/;
 function describeApp(d) {
   if (!d) return "no firmware";
-  const m = /^[0-9a-f]{8}:([cros]):(.+)$/.exec(d.version);
+  const m = LPF_VER.exec(d.version);
   return m ? `${FW_TYPES[m[1]]} for ${m[2]}` : `${d.project} ${d.version} (not this firmware)`;
 }
 
@@ -612,7 +614,13 @@ $("ownFile").onchange = async (e) => {
         st.ownFile = { name: f.name, data, zip: true, info: `nRF52 DFU package, ${pkg.firmware.length} bytes of firmware` };
       } else {
         const img = inspectImage(data);
+        // The post-install commands and the Update checks only fit this firmware.
+        const desc = appDesc(img.merged ? data.subarray(APP_ADDR) : data);
+        const pickHint = " Pick a .bin from a MeshCore Low Power Firmware release.";
+        if (!desc) throw new Error("no firmware app in this file." + pickHint);
+        if (!LPF_VER.test(desc.version)) throw new Error("this is not MeshCore Low Power Firmware." + pickHint);
         st.ownFile = { name: f.name, data, zip: false, merged: img.merged, info: describeImage(data, img) };
+        if (!img.merged) st.mode = "update";
       }
     }
     catch (err) { log(`${f.name}: ${err.message}`); e.target.value = ""; }
