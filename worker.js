@@ -4,10 +4,13 @@
 const REPO = "dt267/MeshCore-Low-Power-Firmware";
 // No leading dot: "." and ".." would walk the GitHub URL up out of the release download path.
 const SAFE = /^[A-Za-z0-9_-][A-Za-z0-9._-]*$/;
-const CORS = { "Access-Control-Allow-Origin": "*" };
+// Only the hosted page may use this proxy, so a copy of the page on another site cannot spend its quota.
+const ORIGIN = "https://dt267.github.io";
+const CORS = { "Access-Control-Allow-Origin": ORIGIN, "Vary": "Origin" };
 
 export default {
   async fetch(req) {
+    if (req.headers.get("Origin") !== ORIGIN) return new Response("forbidden", { status: 403 });
     if (req.method === "OPTIONS") return new Response(null, { headers: { ...CORS, "Access-Control-Allow-Methods": "GET" } });
     const parts = new URL(req.url).pathname.split("/");
     // Only plain names: nothing here may steer the request to another URL.
