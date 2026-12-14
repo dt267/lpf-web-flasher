@@ -319,6 +319,18 @@ async function fetchAsset(a) {
   return new Uint8Array(await r.arrayBuffer());
 }
 
+// The epoch is filled in at send time: the first boot can take 20 s.
+const TIME_CMD = "time";
+
+// The firmware keeps a fixed offset: a DST change needs a new install or the app.
+function clockCmds() {
+  const off = -new Date().getTimezoneOffset();
+  const a = Math.abs(off);
+  const tz = `${off < 0 ? "-" : "+"}${Math.floor(a / 60)}:${String(a % 60).padStart(2, "0")}`;
+  return [`set tz.offset ${tz}`, TIME_CMD];
+}
+const isClockCmd = (c) => c === TIME_CMD || c.startsWith("set tz.offset ");
+
 function radioCmds() {
   const f = $("freq").value.trim(), bw = $("bw").value.trim(), sf = $("sf").value.trim(), cr = $("cr").value.trim();
   const cmds = [];
@@ -341,7 +353,7 @@ async function install() {
   setBar(0);
   try {
     const full = st.mode === "full";
-    const cmds = full ? radioCmds() : [];
+    const cmds = [...(full ? radioCmds() : []), ...clockCmds()];
     const file = st.ownFile ? st.ownFile.data : await fetchAsset(asset);
     const img = inspectImage(file);
     if (img.chipId !== st.loader.chip.IMAGE_CHIP_ID) throw new Error(`This file is built for another chip (image chip id ${img.chipId}, device ${st.chip}).`);
@@ -390,8 +402,7 @@ async function install() {
     await st.transport.disconnect().catch(() => {});
     st.transport = st.loader = null;
     st.ready = false;
-    if (cmds.length) await applySettings(cmds, false);
-    else log("Done.");
+    await applySettings(cmds, false, full ? 90000 : 15000);
   } catch (e) {
     log("Error: " + (e.message || e));
   }
@@ -430,7 +441,7 @@ async function installNrf(asset) {
   setBar(0);
   $("retryRow").classList.add("hidden");
   try {
-    const cmds = radioCmds();
+    const cmds = [...radioCmds(), ...clockCmds()];
     const pkg = await readDfuPackage(st.ownFile ? st.ownFile.data : await fetchAsset(asset));
     const vid = st.port.getInfo().usbVendorId;
     log("Restarting the device into its bootloader…");
@@ -450,8 +461,7 @@ async function installNrf(asset) {
     log("The device restarts into the new firmware.");
     $("blRow").classList.add("hidden");
     // st.port is still the application port, so the rebooted device is found by its VID/PID.
-    if (cmds.length) await applySettings(cmds, false);
-    else log("Done.");
+    await applySettings(cmds, false, 15000);
   } catch (e) {
     log("Error: " + (e.message || e));
   }
@@ -480,8 +490,11 @@ async function openRebootedPort(ask) {
   return null;
 }
 
-async function applySettings(cmds, ask) {
-  st.pendingCmds = cmds;
+// Any reply line after the "ver" echo proves the CLI reads, even "unknown cmd" from merged sends.
+const VER_REPLY = /\S[^\r\n]*\r?\n/;
+
+async function applySettings(cmds, ask, bootMs) {
+  st.pendingCmds = cmds; st.pendingBootMs = bootMs;
   log("Waiting for the device to boot…");
   let port = await openRebootedPort(ask);
   if (port && ask) await port.open({ baudRate: 115200 });
@@ -495,26 +508,49 @@ async function applySettings(cmds, ask) {
     try { while (!stop) { const { value, done } = await reader.read(); if (done) break; text += new TextDecoder().decode(value); } } catch (_) {}
   })();
   const send = (s) => writer.write(new TextEncoder().encode(s + "\r"));
-  let ok = true;
+  let ok = true, cliSilent = false;
   try {
-    await sleep(2500);
-    // The first boot after a full erase formats SPIFFS before the CLI runs: 16 s measured on a
-    // Heltec V3 (1.5 MB SPIFFS). A command sent meanwhile waits in the UART buffer, and resends
-    // queue up too, so a reply counts only after the device's echo of that command.
-    let first = true;
-    for (const c of cmds) {
-      let answered = false;
+    // Send nothing until the ROM boot log goes quiet: native USB ESP32 boots twice after a reset.
+    const cliAnswers = async () => {
+      const bootMark = text.length;
+      let seen = -1, quietFrom = Date.now();
+      const bootLogUntil = Date.now() + 10000;
+      while (Date.now() < bootLogUntil) {
+        if (text.length !== seen) { seen = text.length; quietFrom = Date.now(); }
+        const entry = /entry 0x[0-9a-f]+\r?\n/i.test(text.slice(bootMark));
+        if (Date.now() - quietFrom >= (entry ? 1000 : 3000)) break;
+        await sleep(50);
+      }
+      // The first boot after an erase formats SPIFFS for up to 18 s before the CLI runs.
+      const verMark = text.length;
+      const verReply = () => { const out = text.slice(verMark); const e = out.indexOf("ver"); return e >= 0 && VER_REPLY.test(out.slice(e + 3)); };
+      const until = Date.now() + bootMs;
+      for (let n = 0; Date.now() < until && !verReply(); n++) {
+        if (n === 0 || (n < 3 && !text.slice(verMark).includes("ver"))) await send("ver");
+        const next = Math.min(until, Date.now() + 10000);
+        while (Date.now() < next && !verReply()) await sleep(100);
+      }
+      return verReply();
+    };
+    cliSilent = !(await cliAnswers());
+    // On native USB a reply can stay in the node until more input arrives: resend.
+    for (const c of cliSilent ? [] : cmds) {
+      let answered = false, sends = 0, first = null, sent = null, retryAt = 0;
       const mark = text.length;
-      const until = Date.now() + (first ? 90000 : 12000);
-      let next = 0;
-      first = false;
+      const until = Date.now() + 12000;
       log("> " + c);
       while (Date.now() < until && !answered) {
-        if (Date.now() >= next) { await send(c); next = Date.now() + 10000; }
-        await sleep(100);
         const out = text.slice(mark);
-        const echo = out.indexOf(c);
-        const m = echo < 0 ? null : /(OK[^\r\n]*|Error[^\r\n]*|Unknown[^\r\n]*)/.exec(out.slice(echo + c.length));
+        const echoed = sent !== null && out.lastIndexOf(sent) >= 0;
+        if (sends === 0 || (sends < 3 && echoed && Date.now() >= retryAt)) {
+          sent = c === TIME_CMD ? `time ${Math.floor(Date.now() / 1000)}` : c;
+          if (first === null) first = sent;
+          await send(sent); sends++; retryAt = Date.now() + 3000;
+        }
+        await sleep(100);
+        const o = text.slice(mark);
+        const echo = o.indexOf(first);
+        const m = echo < 0 ? null : /(OK[^\r\n]*|\(?ERR[^\r\n]*|error[^\r\n]*|unknown[^\r\n]*)\r?\n/i.exec(o.slice(echo + first.length));
         if (m) { log("  " + m[1]); answered = true; if (!m[1].startsWith("OK")) ok = false; }
       }
       if (!answered) { ok = false; break; }
@@ -526,7 +562,12 @@ async function applySettings(cmds, ask) {
     reader.releaseLock(); writer.releaseLock();
     await port.close().catch(() => {});
   }
-  if (!ok && !/OK|Error|Unknown/.test(text)) return needRetry("No reply from the device.");
+  if (cliSilent) {
+    // Only the clock was to be set: a node that takes no commands over USB is not an error.
+    if (cmds.every(isClockCmd)) { log("Done. The clock was not set: this firmware takes no commands over USB."); $("retryRow").classList.add("hidden"); return; }
+    return needRetry("No reply from the device.");
+  }
+  if (!ok && !/OK|ERR|error|unknown/i.test(text)) return needRetry("No reply from the device.");
   log(ok ? "Settings applied. Done." : "Some settings were refused, see above.");
   $("retryRow").classList.add("hidden");
 }
@@ -574,6 +615,6 @@ $("ownFile").onchange = async (e) => {
 if (!("serial" in navigator)) { $("noSerial").classList.remove("hidden"); $("connectBtn").disabled = true; }
 $("connectBtn").onclick = connect;
 $("installBtn").onclick = install;
-$("retryBtn").onclick = () => applySettings(st.pendingCmds, true).catch((e) => log("Error: " + e.message));
+$("retryBtn").onclick = () => applySettings(st.pendingCmds, true, Math.max(st.pendingBootMs, 30000)).catch((e) => log("Error: " + e.message));
 fillPresets();
 loadReleases();
