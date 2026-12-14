@@ -27,8 +27,7 @@ function parseAssets(list) {
   const assets = [];
   for (const a of list) {
     const m = NAME_RE.exec(a.name);
-    // Only what the page installs: merged ESP32 images (Full install and Update), nRF52 .zip DFU
-    // packages, and nRF52 .uf2 for drag and drop.
+    // Only what the page installs or offers: merged .bin, nRF52 .zip and .uf2.
     if (m && (m[5] || m[6] === "uf2" || m[6] === "zip")) assets.push({ name: a.name, board: m[1], role: m[2], variant: m[3].replace(/^_/, ""), merged: !!m[5], ext: m[6] });
   }
   return assets;
@@ -189,8 +188,7 @@ function inspectImage(data) {
 
 const PT_ADDR = 0x8000, PT_SIZE = 0xC00, OTADATA_ADDR = 0xE000, OTADATA_SIZE = 0x2000;
 
-// esptool-js 0.7.1 readFlash leaves the stub's 16-byte MD5 packet unread, which shifts every later
-// reply by one packet (seen as hangs and SLIP errors on native USB): read it here.
+// esptool-js 0.7.1 readFlash leaves the stub's MD5 packet unread, which shifts every later reply.
 async function readFlash(addr, len) {
   const data = await st.loader.readFlash(addr, len);
   await st.transport.read(1000).catch(() => {});
@@ -241,9 +239,7 @@ const WDT_REGS = {
   "ESP32-C3": [0x60008090, 0x600080A8, 0x600080AC, 0x600080B0],
 };
 
-// Over USB-Serial-JTAG the RTC and super watchdogs keep running in download mode and reset the chip
-// within seconds of idling (e.g. while the firmware downloads). esptool disables them; esptool-js
-// 0.7.1 does so only for the ESP32-P4.
+// On USB-Serial-JTAG these watchdogs reset an idle chip in download mode; esptool-js 0.7.1 leaves them on.
 async function disableWatchdogs() {
   const info = st.port.getInfo();
   const regs = WDT_REGS[st.chip];
@@ -339,7 +335,6 @@ function clockCmds() {
   const tz = `${off < 0 ? "-" : "+"}${Math.floor(a / 60)}:${String(a % 60).padStart(2, "0")}`;
   return [`set tz.offset ${tz}`, TIME_CMD];
 }
-const isClockCmd = (c) => c === TIME_CMD || c.startsWith("set tz.offset ");
 
 function radioCmds() {
   const f = $("freq").value.trim(), bw = $("bw").value.trim(), sf = $("sf").value.trim(), cr = $("cr").value.trim();
@@ -385,12 +380,12 @@ async function install() {
       if (data[0] !== 0xE9) throw new Error("No app image at 0x10000 in this file.");
       if (data.length > app0Size) throw new Error("This app is larger than the app0 partition: use Full install.");
       addr = APP_ADDR;
-      // An OTA over WiFi may have made app1 the boot partition; blank otadata makes the bootloader start app0.
+      // A WiFi OTA may have made app1 the boot partition: blank otadata boots app0.
       extra = [{ data: new Uint8Array(OTADATA_SIZE).fill(0xFF), address: OTADATA_ADDR }];
     }
     const files = [{ data, address: addr }, ...extra];
     log(full ? "Erasing the whole flash…" : "Writing the app only, settings kept.");
-    // Like esptool: the loader computes the MD5 of what it wrote and esptool-js compares it with the file's.
+    // Verified like esptool: the loader's flash MD5 against the file's.
     await st.loader.writeFlash({
       fileArray: files,
       flashMode: "keep", flashFreq: "keep", flashSize: "keep",
@@ -401,8 +396,7 @@ async function install() {
     log("Verified: the flash MD5 matches the file.");
     setBar(100);
     log("Rebooting…");
-    // esptool-js 0.7.1 HardReset only releases RTS and never asserts it, so the chip is not reset.
-    // DTR low keeps GPIO0 high (normal boot) on both USB-Serial-JTAG and a UART auto-reset circuit.
+    // esptool-js 0.7.1 HardReset never asserts RTS; DTR low keeps GPIO0 high for a normal boot.
     log("Hard resetting…");
     await st.transport.setDTR(false);
     await st.transport.setRTS(true);
@@ -487,7 +481,6 @@ async function installNrf(asset) {
 async function openRebootedPort(ask) {
   const info = st.port?.getInfo() || {};
   if (ask) return navigator.serial.requestPort({ filters: info.usbVendorId ? [{ usbVendorId: info.usbVendorId }] : [] });
-  // Native USB (USB-Serial-JTAG) re-enumerates on reset; a UART bridge keeps the same port.
   for (let t = 0; t < 40; t++) {
     for (const p of await navigator.serial.getPorts()) {
       const i = p.getInfo();
@@ -573,8 +566,6 @@ async function applySettings(cmds, ask, bootMs) {
     await port.close().catch(() => {});
   }
   if (cliSilent) {
-    // Only the clock was to be set: a node that takes no commands over USB is not an error.
-    if (cmds.every(isClockCmd)) { log("Done. The clock was not set: this firmware takes no commands over USB."); $("retryRow").classList.add("hidden"); return; }
     return needRetry("No reply from the device.");
   }
   if (!ok && !/OK|ERR|error|unknown/i.test(text)) return needRetry("No reply from the device.");
@@ -583,7 +574,7 @@ async function applySettings(cmds, ask, bootMs) {
 }
 
 function needRetry(why) {
-  log(`${why} Press RESET on the device, then "Reconnect and apply settings". If it still does not answer, this firmware does not take settings over USB: set the radio in the app.`);
+  log(`${why} Press RESET on the device, then "Reconnect and apply settings". If it still does not answer, set the clock and radio in the app.`);
   $("retryRow").classList.remove("hidden");
 }
 
