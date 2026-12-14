@@ -2,7 +2,8 @@
 // GitHub release downloads send no CORS header, so the page fetches them through here; each
 // request still goes to GitHub, so download_count keeps counting.
 const REPO = "dt267/MeshCore-Low-Power-Firmware";
-const SAFE = /^[A-Za-z0-9._-]+$/;
+// No leading dot: "." and ".." would walk the GitHub URL up out of the release download path.
+const SAFE = /^[A-Za-z0-9_-][A-Za-z0-9._-]*$/;
 const CORS = { "Access-Control-Allow-Origin": "*" };
 
 export default {

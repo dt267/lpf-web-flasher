@@ -14,7 +14,8 @@ import urllib.request
 from pathlib import Path
 
 REPO = "dt267/MeshCore-Low-Power-Firmware"
-SAFE = re.compile(r"^[A-Za-z0-9._-]+$")
+# No leading dot: "." and ".." would walk the GitHub URL up out of the release download path.
+SAFE = re.compile(r"^[A-Za-z0-9_-][A-Za-z0-9._-]*$")
 ROOT = Path(__file__).resolve().parent
 
 
