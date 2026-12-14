@@ -98,11 +98,19 @@ function render() {
   let boards = [...new Set(assets.map((a) => a.board))];
   boards.sort((a, b) => boardInfo(a).name.localeCompare(boardInfo(b).name));
   if (st.board && !boards.includes(st.board)) st.board = null;
-  $("boards").replaceChildren(...boards.map((b) => pill(boardInfo(b).name, b === st.board, async () => {
-    st.board = b; st.role = null;
+  const sel = $("boards"), opt = (v, t) => Object.assign(document.createElement("option"), { value: v, textContent: t });
+  const groups = [...new Set(boards.map((b) => boardInfo(b).chip))].map((chip) => {
+    const g = Object.assign(document.createElement("optgroup"), { label: chip || "Other" });
+    g.append(...boards.filter((b) => boardInfo(b).chip === chip).map((b) => opt(b, boardInfo(b).name)));
+    return g;
+  });
+  sel.replaceChildren(Object.assign(opt("", "Choose a board…"), { disabled: true }), ...groups);
+  sel.value = st.board || "";
+  sel.onchange = async () => {
+    const b = sel.value; st.board = b; st.role = null;
     if (st.ready && !boardMatches(b)) { log(`The connected ${st.chip} does not fit ${boardInfo(b).name}.`); await disconnect(true); }
     render();
-  })));
+  };
   $("connectHint").textContent = "Plug in over USB and press Connect. If no port shows up, " + (!st.board ? "double-press RESET (nRF52) or hold BOOT while pressing RESET (ESP32)."
     : isNrf(st.board) ? "double-press RESET." : "hold BOOT while pressing RESET.");
 

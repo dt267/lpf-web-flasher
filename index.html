@@ -24,7 +24,6 @@
   h1, h2 { margin: 0; font-size: 20px; }
   .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
   .between { justify-content: space-between; }
-  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; }
   button, .pill { min-height: 36px; padding: 0 14px; border-radius: 10px; border: 1px solid var(--field); background: var(--card); color: var(--ink); font: inherit; cursor: pointer; text-align: left; max-width: 100%; overflow-wrap: anywhere; }
   .pill[aria-pressed="true"] { background: var(--ink); border-color: var(--ink); color: var(--card); }
   .primary { background: var(--ink); color: var(--card); border: 0; font-weight: 600; }
@@ -62,8 +61,7 @@
 
   <section>
     <div><div class="step">Step 1</div><h1>Choose board and firmware</h1></div>
-    <div><b>Board</b></div>
-    <div id="boards" class="grid"></div>
+    <label><b>Board</b> <select id="boards"></select></label>
     <div><b>Firmware</b></div>
     <div id="roles" class="row"></div>
     <div id="relInfo" class="mute">Loading the releases…</div>
