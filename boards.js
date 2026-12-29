@@ -21,6 +21,16 @@ export const BOARDS = {
   WioTrackerL1Eink:      { name: "Seeed Wio Tracker L1 E-Ink", chip: "nRF52840" },
 };
 
+// What the firmware's "board" command answers, per release asset prefix. Two prefixes with one name: the user chooses.
+const REPORTED = {
+  Heltec_v3: /^Heltec (V3|WSL3)$/, Heltec_v4: /^Heltec V4\.[23] (OLED|No Display)$/, Heltec_E213: /^Heltec E213$/, Heltec_E290: /^Heltec E290$/,
+  Heltec_Wireless_Paper: /^Heltec Wireless Paper$/, Xiao_S3_WIO: /^Xiao S3 WIO$/, Ebyte_EoRa_HUB: /^EBYTE EoRa-HUB$/, Waveshare_LR1121: /^Waveshare LR1121$/,
+  Heltec_ct62: /^Heltec CT62$/, Heltec_t096: /^Heltec T096$/, Heltec_t114: /^Heltec T114$/, "LilyGo_T-Echo": /^LilyGo T-Echo$/,
+  ProMicro: /^fakeTec$/, ProMicro_XD6500SxT: /^fakeTec$/, RAK_3401: /^RAK 3401 1W( No Display)?$/, RAK_4631: /^RAK 4631( No Display)?$/,
+  WioTrackerL1: /^Seeed Wio Tracker L1$/, WioTrackerL1Eink: /^Seeed Wio Tracker L1$/,
+};
+export const boardsReported = (name) => Object.keys(REPORTED).filter((k) => REPORTED[k].test(name));
+
 // Same list as RADIO_PRESETS in examples/companion_radio/MyMesh.cpp. hash = path hash bytes, 0 = leave it.
 export const PRESETS = [
   ["Australia", 915.8, 250, 10, 5, 0],

@@ -1,7 +1,8 @@
 import { ESPLoader, Transport } from "./vendor/esptool-js-0.7.1.js";
-import { BOARDS, PRESETS } from "./boards.js";
+import { BOARDS, PRESETS, boardsReported } from "./boards.js";
 import { md5hex } from "./md5.js";
 import { readDfuPackage, touch1200, dfuFlash } from "./nrfdfu.js";
+import { openLink, sameDevice, readBackup, writeBackup, backupKind, backupFits } from "./backup.js";
 
 const REPO = "dt267/MeshCore-Low-Power-Firmware";
 const APP_ADDR = 0x10000;
@@ -12,7 +13,14 @@ const $ = (id) => document.getElementById(id);
 const st = {
   releases: [],       // the 5 newest installable releases
   release: null,      // the chosen one: { tag, title, pre, assets: [{name, board, role, variant, merged, ext}] }
-  port: null, transport: null, loader: null, chip: null, ready: false,   // ready: connected and checked
+  port: null,         // the device's port, from Connect to Disconnect
+  link: null,         // the open link to its firmware, kept alive; null while it does not answer
+  search: null,       // the running search for that link
+  busy: null,         // "install" or "backup" while one runs
+  autoBoard: false,   // the board was chosen by the device's answer, not by the user
+  tag: null,          // { device, firmware } as the connected device names itself
+  reported: [],       // the boards the firmware's own answer fits
+  transport: null, loader: null, chip: null,   // chip: nRF52 at Connect, ESP32 from Install on
   board: null, role: null, mode: "full", ownFile: null,
 };
 
@@ -69,7 +77,7 @@ const PROXY = location.hostname === "localhost" ? "" : "https://lpf-flasher.77-a
 const NRF_VIDS = [0x239A, 0x2886];
 const isNrf = (b) => boardInfo(b).chip === "nRF52840" || (st.release?.assets || []).some((a) => a.board === b && a.ext === "uf2");
 function boardMatches(b) {
-  if (!st.chip) return true;
+  if (!st.chip) return !st.port || !isNrf(b);
   if (st.chip === "nRF52840" || isNrf(b)) return st.chip === "nRF52840" && isNrf(b);
   const c = boardInfo(b).chip;
   return c === null || c === st.chip;
@@ -106,12 +114,15 @@ function render() {
   sel.replaceChildren(Object.assign(opt("", "Choose a board…"), { disabled: true }), ...groups);
   sel.value = st.board || "";
   sel.onchange = async () => {
-    const b = sel.value; st.board = b; st.role = null;
-    if (st.ready && !boardMatches(b)) { log(`The connected ${st.chip} does not fit ${boardInfo(b).name}.`); await disconnect(true); }
+    const b = sel.value; st.board = b; st.role = null; st.autoBoard = false;
+    if (st.port && !boardMatches(b)) { await disconnect(); connSay(`Disconnected. Your device is not a ${boardInfo(b).name}.`); }
     render();
   };
-  $("connectHint").textContent = "Plug in over USB and press Connect. If no port shows up, " + (!st.board ? "double-press RESET (nRF52) or hold BOOT while pressing RESET (ESP32)."
-    : isNrf(st.board) ? "double-press RESET." : "hold BOOT while pressing RESET.");
+  // The bootloader has no console, so that way in is offered on the install tab alone.
+  const boot = !st.board || $("panInstall").classList.contains("hidden") ? ""
+    : "\nDevice not in the list? " + (isNrf(st.board) ? "Press RESET twice quickly, then press Connect again."
+      : "Hold the BOOT (or PRG) button, press RESET, then press Connect again.");
+  $("connectHint").textContent = "Plug the device into USB, press its RESET button, then press Connect and choose it in the list." + boot;
 
   const roleKeys = st.board ? [...new Set(assets.filter((a) => a.board === st.board).map(roleKey))] : [];
   if (st.role && !roleKeys.includes(st.role)) st.role = null;
@@ -128,39 +139,55 @@ function render() {
 
   const full = st.mode === "full";
   $("netSec").classList.toggle("hidden", !nrf && !full);
-  $("netStep").textContent = nrf ? "Step 3" : "Step 3 · Full install only";
-  $("installStep").textContent = nrf || full ? "Step 4" : "Step 3";
+  $("netStep").textContent = nrf ? "Step 2" : "Step 2 · Full install only";
+  $("installStep").textContent = nrf || full ? "Step 3" : "Step 2";
 
   const asset = pickAsset();
   $("modeNote").classList.toggle("warn", ownFileClash());
   if (nrf) {
     const uf2 = (st.release?.assets || []).find((a) => a.board === st.board && roleKey(a) === st.role && a.ext === "uf2");
     $("modeNote").style.whiteSpace = "normal";
-    $("modeNote").textContent = "Installs through the board's bootloader and keeps settings. " + clashText();
+    $("modeNote").textContent = "Your settings are kept. " + clashText();
     if (uf2) {
       const a = Object.assign(document.createElement("a"), { href: "#", textContent: `Or download ${uf2.name}` });
       a.onclick = (e) => { e.preventDefault(); downloadUf2(uf2); };
-      $("modeNote").append(a, " and copy it onto the USB drive that appears after a double-press of RESET.");
+      $("modeNote").append(a, ", press RESET twice quickly and copy the file onto the USB drive that appears.");
     }
   } else {
     const modeText = full
-      ? "Erases the whole flash, then installs the firmware. For a first install or when coming from other firmware."
-      : "Writes only the app at 0x10000 and keeps settings and contacts. Only for a device already running this firmware.";
+      ? "Erases everything on the device, settings and contacts too. For a new device, or one with other firmware."
+      : "Keeps your settings and contacts. For a device that already has MeshCore Low Power Firmware.";
     $("modeNote").style.whiteSpace = "pre-line";
     $("modeNote").textContent = modeText + (ownFileClash() ? "\n" + clashText() : "");
+  }
+
+  if (st.board && st.reported.length && !st.reported.includes(st.board)) {
+    $("modeNote").classList.add("warn");
+    $("modeNote").prepend(`The connected device is a ${st.reported.map((b) => boardInfo(b).name).join(" or ")}. `);
   }
 
   const btn = $("installBtn");
   const label = st.ownFile ? st.ownFile.name : asset?.name;
   btn.textContent = label ? `Install ${label}` : "Install";
-  btn.disabled = !st.ready || !label || ownFileClash();
+  btn.disabled = !st.port || !label || ownFileClash() || !!st.busy;
+  $("connectBtn").textContent = st.port ? "Disconnect" : "Connect";
+  $("connectBtn").disabled = !!st.busy;
+  $("facts").classList.toggle("hidden", !st.port);
+  $("connectHint").classList.toggle("hidden", !!st.port);
+  $("tabInstall").disabled = st.busy === "backup";
+  $("tabConsole").disabled = st.busy === "install";
+  $("retryBtn").disabled = !!st.busy;
+  $("bkpBox").classList.toggle("hidden", !!st.link && !hasBackup());
+  ["bkpBtn", "rstBtn", "conIn", "conBtn"].forEach((k) => ($(k).disabled = !!st.busy || !st.link));
 }
 
+// "get tag" came with the backup command; the sensor firmware has only the tag.
+const hasBackup = () => !!st.tag && st.tag.firmware !== "sensor";
 const nrfTarget = () => (st.board ? isNrf(st.board) : st.chip === "nRF52840");
 // An app-only file has no bootloader or partition table, so it cannot follow a full erase.
 function ownFileClash() {
   if (!st.ownFile) return false;
-  if ((st.board || st.chip) && st.ownFile.zip !== nrfTarget()) return true;
+  if ((st.board || st.port) && st.ownFile.zip !== nrfTarget()) return true;
   return !st.ownFile.zip && !st.ownFile.merged && st.mode === "full";
 }
 function clashText() {
@@ -255,65 +282,144 @@ async function disableWatchdogs() {
 
 const terminal = { clean() {}, writeLine(s) { log(s); }, write(s) { log(s); } };
 
+function fact(id, text) {
+  $(id).textContent = text || "";
+  $(id).parentElement.classList.toggle("hidden", !text);
+}
+function connSay(msg) { $("connMsg").textContent = msg; }
+
+// One connection for both tabs, to the running firmware. Only Install takes the device into its bootloader.
 async function connect() {
-  if (st.ready || st.loader) return disconnect();
-  $("connectBtn").disabled = true;
-  try {
-    st.port = await navigator.serial.requestPort();
-    const vid = st.port.getInfo().usbVendorId;
-    if (st.board && NRF_VIDS.includes(vid) !== isNrf(st.board)) throw new Error(`This port is not a ${boardInfo(st.board).name}: pick another port or another board.`);
-    if (NRF_VIDS.includes(vid)) {
-      // The nRF52 app speaks no bootloader protocol: Install restarts it into DFU mode.
-      st.chip = "nRF52840";
-      $("fChip").textContent = st.chip;
-      // Flash size and the app at 0x10000 are ESP32 facts.
-      ["fFlash", "fApp"].forEach((k) => $(k).parentElement.classList.add("hidden"));
-      $("facts").classList.remove("hidden");
-      $("connectHint").classList.add("hidden");
-      $("connectBtn").textContent = "Disconnect";
-      st.ready = true;
-      log("Connected to an nRF52 board.");
-      $("connectBtn").disabled = false;
-      return render();
-    }
-    st.transport = new Transport(st.port, false);
-    st.loader = new ESPLoader({ transport: st.transport, baudrate: 460800, romBaudrate: 115200, terminal,
-      // Chrome's default 255-byte read buffer overruns on native USB and esptool-js drops the bytes.
-      serialOptions: { bufferSize: 65536 } });
-    $("log").textContent = "Connecting…";
-    await st.loader.main();
-    st.chip = st.loader.chip.CHIP_NAME;
-    if (st.board && !boardMatches(st.board)) throw new Error(`This device has an ${st.chip}, not the chip of ${boardInfo(st.board).name}: pick another port or another board.`);
-    await disableWatchdogs();
-    const size = await st.loader.detectFlashSize();
-    const head = await readFlash(APP_ADDR, 0x100);
-    const d = appDesc(head);
-    $("fChip").textContent = st.chip;
-    $("fFlash").textContent = size || "unknown";
-    ["fFlash", "fApp"].forEach((k) => $(k).parentElement.classList.remove("hidden"));
-    $("fApp").textContent = describeApp(d);
-    $("facts").classList.remove("hidden");
-    $("connectHint").classList.add("hidden");
-    $("connectBtn").textContent = "Disconnect";
-    st.ready = true;
-    log("Connected.");
-  } catch (e) {
-    log("Connect failed: " + (e.message || e));
-    await disconnect(true);
+  if (st.port) {
+    await disconnect();
+    return connSay("Disconnected.");
   }
-  $("connectBtn").disabled = false;
+  let port;
+  try { port = await navigator.serial.requestPort(); } catch (_) { return connSay("No device chosen."); }
+  const nrf = NRF_VIDS.includes(port.getInfo().usbVendorId);
+  // A board chosen for another device does not count; one the user chose for a silent board does.
+  if (st.board && nrf !== isNrf(st.board)) st.board = st.role = null;
+  st.port = port;
+  st.reported = [];
+  st.chip = nrf ? "nRF52840" : null;
+  ["fBoard", "fVer", "fFlash"].forEach((k) => fact(k, ""));
+  fact("fChip", st.chip);
+  findLink();
+}
+
+async function disconnect() {
+  await dropLink();
+  st.port = st.chip = null;
+  forgetDevice();
   render();
 }
 
-async function disconnect(quiet) {
-  try { if (st.transport) await st.transport.disconnect(); } catch (_) {}
-  st.transport = st.loader = st.chip = st.port = null;
-  st.ready = false;
-  $("facts").classList.add("hidden");
-  $("connectHint").classList.remove("hidden");
-  $("connectBtn").textContent = "Connect";
-  if (!quiet) log("Disconnected.");
+// What was chosen or shown for a device goes with it.
+function forgetDevice() {
+  st.reported = [];
+  st.tag = null;
+  if (st.autoBoard) st.board = st.role = null;
+  st.autoBoard = false;
+  st.mode = "full";
+  $("bkpBar").style.width = "0";
+  bkpSay("");
+}
+
+// Runs until the firmware answers: a silent device can be installed all the same.
+// again: the same device after a restart, so the user's choice of board and firmware stays.
+function findLink({ nagMs = 0, waitMs, again = false, silent = "Connected. You can install firmware now." } = {}) {
+  const o = {};
+  connSay("Connecting…");
   render();
+  const run = (async () => {
+    try {
+      const link = await openLink(st.port, () => connSay(silent), { nagMs, waitMs, o });
+      if (!link) return;
+      const ver = await link.ask("ver"), board = await link.ask("board"), role = await link.ask("get role");
+      const tag = /(\S+) (companion|repeater|room_server|sensor)\s*$/.exec(await link.ask("get tag"));
+      if (o.stop) return await link.close();
+      const known = (t) => (/^(unknown|err)/i.test(t) ? "" : t);
+      fact("fVer", known(ver)); fact("fBoard", known(board));
+      st.tag = tag && { device: tag[1], firmware: tag[2] };
+      holdLink(link);
+      connSay("Connected. " + (again ? "" : chooseReported(board, role, ver)));
+    } catch (_) {
+      st.port = st.chip = null;
+      forgetDevice();
+      connSay("The device was disconnected. Plug it in, press its RESET button, then press Connect.");
+    }
+    if (st.search?.o === o) st.search = null;
+    render();
+  })();
+  st.search = { o, run };
+}
+
+// The tag of the firmware is the board's name in the releases, in lower case. An ESP32 image cuts it at 20 characters.
+const isDevice = (board, tag) => board.toLowerCase() === tag || (tag.length === 20 && board.toLowerCase().startsWith(tag));
+
+// The device knows best which board it is; the choice stays open to the user.
+function chooseReported(name, role, ver) {
+  // This firmware's build date carries "dt267": such a device keeps its settings unless the user says otherwise.
+  st.mode = /dt267/.test(ver) || (st.ownFile && !st.ownFile.zip && !st.ownFile.merged) ? "update" : "full";
+  const tagged = Object.keys(BOARDS).filter((b) => st.tag && isDevice(b, st.tag.device));
+  st.reported = tagged.length ? tagged : boardsReported(name);
+  const offered = st.reported.filter((b) => (st.release?.assets || []).some((a) => a.board === b));
+  if (offered.length === 1) {
+    st.board = offered[0];
+    st.autoBoard = true;
+    // A companion has no "get role".
+    st.role = Object.keys(ROLES).find((r) => role.includes(r)) || "companion_radio";
+    return `${boardInfo(st.board).name}, ${ROLES[st.role]}.`;
+  }
+  if (offered.length > 1) return `Choose your board below: ${offered.map((b) => boardInfo(b).name).join(" or ")}.`;
+  return "Choose your board below.";
+}
+
+function holdLink(link) {
+  st.link = link;
+  st.port = link.port;
+  link.hold(async () => {
+    st.link = null;
+    await link.close();
+    // A restart takes away a USB port of the chip's own; it is back in a few seconds.
+    findLink({ waitMs: 15000, nagMs: 15000, again: true });
+    connSay("Lost the device. Trying to reconnect…");
+  }, conPrint);
+}
+
+// Ends the link or the search for it, so that the port is free.
+async function dropLink() {
+  const { link, search } = st;
+  st.link = st.search = null;
+  if (search) { search.o.stop = true; await search.run; }
+  // The search may have found it in that moment.
+  for (const l of new Set([link, st.link])) if (l) await l.close();
+  st.link = null;
+}
+
+// An ESP32 into its bootloader, and what it says there about itself.
+async function enterBootloader() {
+  st.chip = null;
+  st.transport = new Transport(st.port, false);
+  st.loader = new ESPLoader({ transport: st.transport, baudrate: 460800, romBaudrate: 115200, terminal,
+    // Chrome's default 255-byte read buffer overruns on native USB and esptool-js drops the bytes.
+    serialOptions: { bufferSize: 65536 } });
+  log("Restarting the device into its bootloader…");
+  await st.loader.main();
+  st.chip = st.loader.chip.CHIP_NAME;
+  fact("fChip", st.chip);
+  if (st.board && !boardMatches(st.board)) throw new Error(`Your device is not a ${boardInfo(st.board).name}. Choose the right board. Nothing was changed.`);
+  await disableWatchdogs();
+  fact("fFlash", await st.loader.detectFlashSize());
+  log("The device has: " + describeApp(appDesc(await readFlash(APP_ADDR, 0x100))));
+}
+
+// Back into the firmware, after an install or one that was refused.
+async function leaveBootloader() {
+  if (!st.transport) return;
+  try { await resetToApp(); } catch (_) {}
+  await st.transport.disconnect().catch(() => {});
+  st.transport = st.loader = null;
 }
 
 // ---- install -----------------------------------------------------------------
@@ -350,69 +456,93 @@ function radioCmds() {
   return cmds;
 }
 
+async function resetToApp() {
+  log("Hard resetting…");
+  const { usbVendorId, usbProductId } = st.port.getInfo();
+  const regs = WDT_REGS[st.chip];
+  if (regs && usbVendorId === 0x303A && usbProductId === 0x1001) {
+    // RTS leaves such a chip in download mode; the watchdog resets it fully. Values as in esptool's watchdog_reset().
+    const [cfg0, wprot] = regs;
+    await st.loader.writeReg(wprot, 0x50D83AA1);
+    await st.loader.writeReg(cfg0 + 4, 2000);
+    await st.loader.writeReg(cfg0, ((1 << 31) | (5 << 28) | (1 << 8) | 2) >>> 0);
+    await st.loader.writeReg(wprot, 0).catch(() => {});
+    return sleep(500);
+  }
+  // esptool-js 0.7.1 HardReset never asserts RTS; DTR low keeps GPIO0 high for a normal boot.
+  await st.transport.setDTR(false);
+  await st.transport.setRTS(true);
+  await sleep(200);
+  await st.transport.setRTS(false);
+  await sleep(200);
+}
+
+// work takes the port from the console with dropLink(), once it has everything it needs; it is given back here.
+async function runInstall(work) {
+  if (st.busy || !st.port) return;
+  st.busy = "install";
+  $("retryRow").classList.add("hidden");
+  render();
+  let ok = false;
+  try {
+    ok = await work();
+  } catch (e) { log("Error: " + (e.message || e)); }
+  await leaveBootloader();
+  $("blRow").classList.add("hidden");
+  st.busy = null;
+  // The device starts on its own now: ask for a RESET only when that takes too long.
+  if (!st.link && !st.search) findLink({ nagMs: 25000, silent: "Press RESET on the device." });
+  render();
+  if (ok) log("Done. To change settings or restore a backup, open the Serial console tab.");
+}
+
 async function install() {
   const asset = pickAsset();
   if (nrfTarget()) return installNrf(asset);
-  $("installBtn").disabled = $("connectBtn").disabled = true;
-  $("retryRow").classList.add("hidden");
   setBar(0);
-  try {
-    const full = st.mode === "full";
-    const cmds = [...(full ? radioCmds() : []), ...clockCmds()];
-    const file = st.ownFile ? st.ownFile.data : await fetchAsset(asset);
-    const img = inspectImage(file);
-    if (img.chipId !== st.loader.chip.IMAGE_CHIP_ID) throw new Error(`This file is built for another chip (image chip id ${img.chipId}, device ${st.chip}).`);
-    if (full && !img.merged) throw new Error("Full install needs a merged image.");
-    let data = file, addr = 0, extra = [];
-    if (!full) {
-      // Every partition table of this firmware has otadata at 0xE000 and app0 at 0x10000.
-      let app0Size = Infinity;
-      if (img.merged) {
-        const imgTable = file.subarray(PT_ADDR, PT_ADDR + PT_SIZE);
-        const devMd5 = await st.loader.flashMd5sum(PT_ADDR, PT_SIZE);
-        if (devMd5 !== md5hex(imgTable)) throw new Error("The device's partition table differs from this firmware's, so it runs other firmware or a build for another board: use Full install.");
-        app0Size = parseTable(imgTable).app0?.size ?? Infinity;
-        // Update with a merged file writes only its app part.
-        data = file.subarray(APP_ADDR);
-      } else {
-        log("App-only file: the device's partition table is not checked.");
-      }
-      if (data[0] !== 0xE9) throw new Error("No app image at 0x10000 in this file.");
-      if (data.length > app0Size) throw new Error("This app is larger than the app0 partition: use Full install.");
-      addr = APP_ADDR;
-      // A WiFi OTA may have made app1 the boot partition: blank otadata boots app0.
-      extra = [{ data: new Uint8Array(OTADATA_SIZE).fill(0xFF), address: OTADATA_ADDR }];
+  const full = st.mode === "full";
+  const cmds = [...(full ? radioCmds() : []), ...clockCmds()];
+  const file = st.ownFile ? st.ownFile.data : await fetchAsset(asset);
+  const img = inspectImage(file);
+  if (full && !img.merged) throw new Error("Full install needs a merged image.");
+  await dropLink();
+  await enterBootloader();
+  if (img.chipId !== st.loader.chip.IMAGE_CHIP_ID) throw new Error(`This file is for another board. Nothing was changed.`);
+  let data = file, addr = 0, extra = [];
+  if (!full) {
+    // Every partition table of this firmware has otadata at 0xE000 and app0 at 0x10000.
+    let app0Size = Infinity;
+    if (img.merged) {
+      const imgTable = file.subarray(PT_ADDR, PT_ADDR + PT_SIZE);
+      const devMd5 = await st.loader.flashMd5sum(PT_ADDR, PT_SIZE);
+      if (devMd5 !== md5hex(imgTable)) throw new Error("This device cannot be updated because it has other firmware on it. Use Full install, which erases everything. Nothing was changed.");
+      app0Size = parseTable(imgTable).app0?.size ?? Infinity;
+      // Update with a merged file writes only its app part.
+      data = file.subarray(APP_ADDR);
+    } else {
+      log("App-only file: the device's partition table is not checked.");
     }
-    const files = [{ data, address: addr }, ...extra];
-    log(full ? "Erasing the whole flash…" : "Writing the app only, settings kept.");
-    // Verified like esptool: the loader's flash MD5 against the file's.
-    await st.loader.writeFlash({
-      fileArray: files,
-      flashMode: "keep", flashFreq: "keep", flashSize: "keep",
-      eraseAll: full, compress: true,
-      calculateMD5Hash: md5hex,
-      reportProgress: (i, w, t) => { if (i === 0) setBar((w / t) * 100); },
-    });
-    log("Verified: the flash MD5 matches the file.");
-    setBar(100);
-    log("Rebooting…");
-    // esptool-js 0.7.1 HardReset never asserts RTS; DTR low keeps GPIO0 high for a normal boot.
-    log("Hard resetting…");
-    await st.transport.setDTR(false);
-    await st.transport.setRTS(true);
-    await new Promise((r) => setTimeout(r, 200));
-    await st.transport.setRTS(false);
-    await new Promise((r) => setTimeout(r, 200));
-    await st.transport.disconnect().catch(() => {});
-    st.transport = st.loader = null;
-    st.ready = false;
-    await applySettings(cmds, false, full ? 90000 : 15000);
-  } catch (e) {
-    log("Error: " + (e.message || e));
+    if (data[0] !== 0xE9) throw new Error("No app image at 0x10000 in this file.");
+    if (data.length > app0Size) throw new Error("This app is larger than the app0 partition: use Full install.");
+    addr = APP_ADDR;
+    // A WiFi OTA may have made app1 the boot partition: blank otadata boots app0.
+    extra = [{ data: new Uint8Array(OTADATA_SIZE).fill(0xFF), address: OTADATA_ADDR }];
   }
-  $("connectBtn").disabled = false;
-  if (!st.loader) { st.chip = null; $("facts").classList.add("hidden"); $("connectHint").classList.remove("hidden"); $("connectBtn").textContent = "Connect"; }
-  render();
+  const files = [{ data, address: addr }, ...extra];
+  log(full ? "Erasing the whole flash…" : "Writing the app only, settings kept.");
+  // Verified like esptool: the loader's flash MD5 against the file's.
+  await st.loader.writeFlash({
+    fileArray: files,
+    flashMode: "keep", flashFreq: "keep", flashSize: "keep",
+    eraseAll: full, compress: true,
+    calculateMD5Hash: md5hex,
+    reportProgress: (i, w, t) => { if (i === 0) setBar((w / t) * 100); },
+  });
+  log("Verified: the flash MD5 matches the file.");
+  setBar(100);
+  log("Rebooting…");
+  await leaveBootloader();
+  return applySettings(cmds, false, full ? 90000 : 15000);
 }
 
 // ---- nRF52 ---------------------------------------------------------------------------
@@ -421,7 +551,7 @@ async function downloadUf2(asset) {
   const data = await fetchAsset(asset);
   const url = URL.createObjectURL(new Blob([data]));
   Object.assign(document.createElement("a"), { href: url, download: asset.name }).click();
-  log("Saved. Double-press RESET and copy the file onto the USB drive that appears.");
+  log("Saved. Press RESET twice quickly and copy the file onto the USB drive that appears.");
 }
 
 // A new USB device needs its own permission, which only a click can give.
@@ -440,40 +570,30 @@ function pickBootloaderPort(vid) {
 }
 
 async function installNrf(asset) {
-  if ((!asset && !st.ownFile) || !st.port) return;
-  $("installBtn").disabled = $("connectBtn").disabled = true;
+  if (!asset && !st.ownFile) return false;
   setBar(0);
-  $("retryRow").classList.add("hidden");
-  try {
-    const cmds = [...radioCmds(), ...clockCmds()];
-    const pkg = await readDfuPackage(st.ownFile ? st.ownFile.data : await fetchAsset(asset));
-    const vid = st.port.getInfo().usbVendorId;
-    log("Restarting the device into its bootloader…");
-    // The port is gone if the firmware already dropped USB; the search below still finds the bootloader.
-    try { await touch1200(st.port); } catch (_) {}
-    let port = null;
-    for (let t = 0; t < 20 && !port; t++) {
-      for (const p of [st.port, ...(await navigator.serial.getPorts())]) {
-        if (p.getInfo().usbVendorId !== vid) continue;
-        try { await p.open({ baudRate: 115200 }); await p.close(); port = p; break; } catch (_) {}
-      }
-      if (!port) await sleep(250);
+  const cmds = [...radioCmds(), ...clockCmds()];
+  const pkg = await readDfuPackage(st.ownFile ? st.ownFile.data : await fetchAsset(asset));
+  const vid = st.port.getInfo().usbVendorId;
+  await dropLink();
+  log("Restarting the device into its bootloader…");
+  // The port is gone if the firmware already dropped USB; the search below still finds the bootloader.
+  try { await touch1200(st.port); } catch (_) {}
+  let port = null;
+  for (let t = 0; t < 20 && !port; t++) {
+    for (const p of [st.port, ...(await navigator.serial.getPorts())]) {
+      if (p.getInfo().usbVendorId !== vid) continue;
+      try { await p.open({ baudRate: 115200 }); await p.close(); port = p; break; } catch (_) {}
     }
-    port = port || await pickBootloaderPort(vid);
-    await dfuFlash(port, pkg, (f) => setBar(f * 100), log);
-    setBar(100);
-    log("The device restarts into the new firmware.");
-    $("blRow").classList.add("hidden");
-    // st.port is still the application port, so the rebooted device is found by its VID/PID.
-    await applySettings(cmds, false, 15000);
-  } catch (e) {
-    log("Error: " + (e.message || e));
+    if (!port) await sleep(250);
   }
+  port = port || await pickBootloaderPort(vid);
+  await dfuFlash(port, pkg, (f) => setBar(f * 100), log);
+  setBar(100);
+  log("The device restarts into the new firmware.");
   $("blRow").classList.add("hidden");
-  st.ready = false; st.chip = null;
-  $("facts").classList.add("hidden"); $("connectHint").classList.remove("hidden");
-  $("connectBtn").textContent = "Connect"; $("connectBtn").disabled = false;
-  render();
+  // st.port is still the application port, so the rebooted device is found by its VID/PID.
+  return applySettings(cmds, false, 15000);
 }
 
 // ---- settings over the boot serial window ----------------------------------------
@@ -483,8 +603,7 @@ async function openRebootedPort(ask) {
   if (ask) return navigator.serial.requestPort({ filters: info.usbVendorId ? [{ usbVendorId: info.usbVendorId }] : [] });
   for (let t = 0; t < 40; t++) {
     for (const p of await navigator.serial.getPorts()) {
-      const i = p.getInfo();
-      if (i.usbVendorId === info.usbVendorId && i.usbProductId === info.usbProductId) {
+      if (sameDevice(info, p.getInfo())) {
         try { await p.open({ baudRate: 115200 }); return p; } catch (_) {}
       }
     }
@@ -570,13 +689,148 @@ async function applySettings(cmds, ask, bootMs) {
   }
   if (!ok && !/OK|ERR|error|unknown/i.test(text)) return needRetry("No reply from the device.");
   log(ok ? "Settings applied. Done." : "Some settings were refused, see above.");
-  $("retryRow").classList.add("hidden");
+  return true;
 }
 
 function needRetry(why) {
   log(`${why} Press RESET on the device, then "Reconnect and apply settings". If it still does not answer, set the clock and radio in the app.`);
   $("retryRow").classList.remove("hidden");
+  return false;
 }
+
+// ---- console, backup and restore ----------------------------------------------------------
+
+function bkpSay(msg) { $("bkpMsg").textContent = msg; }
+
+function conPrint(text) {
+  const el = $("con");
+  // The answers to the "\r" that keeps the port open are empty lines.
+  const t = (el.textContent + text.replace(/\r\n?/g, "\n")).replace(/\n{2,}/g, "\n").replace(/^\n/, "");
+  el.textContent = t.slice(-20000);
+  el.scrollTop = 1e9;
+}
+
+const conHist = { list: [], at: 0 };
+
+function conSend(e) {
+  e.preventDefault();
+  const cmd = $("conIn").value.trim();
+  if (!cmd || !st.link) return;
+  $("conIn").value = "";
+  conHist.list.push(cmd); conHist.at = conHist.list.length;
+  if (hasBackup() && /^(backup|restore)\b/.test(cmd)) return conPrint(`${cmd}\nPlease use the Backup and Restore buttons below.\n`);
+  st.link.sendLine(cmd).catch(() => {});
+}
+
+function conKey(e) {
+  const d = { ArrowUp: -1, ArrowDown: 1 }[e.key];
+  if (!d) return;
+  e.preventDefault();
+  conHist.at = Math.min(conHist.list.length, Math.max(0, conHist.at + d));
+  $("conIn").value = conHist.list[conHist.at] || "";
+}
+
+// run may return another link: a restore ends in a restart.
+async function withLink(run) {
+  let link = st.link;
+  if (!link || st.busy) return;
+  st.link = null;
+  st.busy = "backup";
+  render();
+  $("bkpBar").style.width = "0";
+  let keep = true;
+  try {
+    await link.take();
+    link = (await run(link)) || link;
+    $("bkpBar").style.width = "100%";
+  } catch (e) {
+    bkpSay("Error: " + (e.message || e));
+    // After any other error the device may be in the middle of a restore.
+    keep = !!e.idle && !link.lost;
+  }
+  st.busy = null;
+  if (keep) holdLink(link);
+  else { await link.close(); findLink({ again: true, silent: "Press RESET on the device." }); }
+  render();
+}
+
+function saveBackup({ text, data }) {
+  const d = new Date(), p2 = (n) => String(n).padStart(2, "0");
+  const when = `${d.getFullYear()}${p2(d.getMonth() + 1)}${p2(d.getDate())}_${p2(d.getHours())}${p2(d.getMinutes())}${p2(d.getSeconds())}`;
+  const name = `${(data.name || "device").replace(/[\\/:*?"<>|]/g, "_")}_${backupKind(data)}_config_${when}.json`;
+  const url = URL.createObjectURL(new Blob([text], { type: "application/json" }));
+  Object.assign(document.createElement("a"), { href: url, download: name }).click();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+  return name;
+}
+
+$("conForm").onsubmit = conSend;
+$("conIn").onkeydown = conKey;
+const deviceName = (tag, firmware) => {
+  const b = Object.keys(BOARDS).find((k) => isDevice(k, tag));
+  return `${b ? BOARDS[b].name : tag}, ${firmware === "companion" ? ROLES.companion_radio : ROLES[firmware] || firmware}`;
+};
+
+// Always asks, with what is in the file, before anything on the device is replaced.
+function confirmRestore(file, data) {
+  const fits = backupFits(data, st.tag);
+  const rows = [["File", file.name]];
+  if (data.device) rows.push(["Backup from", deviceName(data.device, data.firmware)]);
+  $("rstRows").replaceChildren(...rows.flatMap(([k, v]) => [Object.assign(document.createElement("dt"), { textContent: k }), Object.assign(document.createElement("dd"), { textContent: v })]));
+  $("rstTitle").textContent = fits === "other" ? "This backup is for another device" : "Restore this backup?";
+  $("rstText").textContent = fits === "other" ? "It cannot be restored here."
+    : fits === "unknown" ? "Continue only if this file was made on the same type of device as the connected one. Everything on the device will be replaced."
+    : "Everything on the device will be replaced.";
+  $("rstText").classList.toggle("warn", fits === "unknown");
+  $("rstYes").classList.toggle("hidden", fits === "other");
+  $("rstNo").textContent = fits === "other" ? "Close" : "Cancel";
+  const dlg = $("rstDlg");
+  dlg.returnValue = "";
+  dlg.showModal();
+  return new Promise((resolve) => { dlg.onclose = () => resolve(dlg.returnValue === "yes" && fits !== "other"); });
+}
+
+$("bkpBtn").onclick = () => withLink(async (link) => {
+  bkpSay("Reading…");
+  const b = await readBackup(link, (n) => ($("bkpMsg").textContent = `Reading… ${Math.round(n / 1024)} KB`));
+  bkpSay(`Saved ${saveBackup(b)}.`);
+});
+$("rstBtn").onclick = () => $("rstFile").click();
+$("rstFile").onchange = async (e) => {
+  const f = e.target.files[0];
+  if (!f) return;
+  let data = null;
+  try { data = JSON.parse(await f.text()); } catch (_) {}
+  e.target.value = "";
+  bkpSay("");
+  if (!backupKind(data)) return bkpSay(`${f.name} is not a backup file.`);
+  if (!(await confirmRestore(f, data))) return;
+  await withLink(async (link) => {
+    bkpSay(`Restoring "${data.name}"…`);
+    const reply = await writeBackup(link, data, (p) => ($("bkpBar").style.width = Math.round(p * 100) + "%"));
+    bkpSay("Restored. The device is restarting…");
+    // The restart comes up to 7 s after the reply, and a port behind a USB bridge stays through it.
+    await link.waitLost(10000);
+    await link.close();
+    const next = await openLink(link.port, () => bkpSay("Press RESET on the device."), { waitMs: 90000, nagMs: 15000 });
+    bkpSay(`Restore complete. ${reply.replace(/^(Import done|Restored)\.?,?\s*/, "")}`.trim());
+    return next;
+  });
+};
+
+// ---- tabs ------------------------------------------------------------------------
+
+const TABS = { tabInstall: "panInstall", tabConsole: "panConsole" };
+function showTab(id) {
+  for (const [t, p] of Object.entries(TABS)) {
+    $(t).setAttribute("aria-selected", t === id ? "true" : "false");
+    $(p).classList.toggle("hidden", t !== id);
+  }
+  render();
+  history.replaceState(null, "", id === "tabConsole" ? "#console" : location.pathname + location.search);
+}
+Object.keys(TABS).forEach((t) => ($(t).onclick = () => showTab(t)));
+if (location.hash === "#console") showTab("tabConsole");
 
 // ---- wiring ---------------------------------------------------------------------
 
@@ -619,9 +873,9 @@ $("ownFile").onchange = async (e) => {
   render();
 };
 
-if (!("serial" in navigator)) { $("noSerial").classList.remove("hidden"); $("connectBtn").disabled = true; }
+if (!("serial" in navigator)) { $("noSerial").classList.remove("hidden"); $("connectBtn").classList.add("hidden"); }
 $("connectBtn").onclick = connect;
-$("installBtn").onclick = install;
-$("retryBtn").onclick = () => applySettings(st.pendingCmds, true, Math.max(st.pendingBootMs, 30000)).catch((e) => log("Error: " + e.message));
+$("installBtn").onclick = () => runInstall(install);
+$("retryBtn").onclick = () => runInstall(async () => { await dropLink(); return applySettings(st.pendingCmds, true, Math.max(st.pendingBootMs, 30000)); });
 fillPresets();
 loadReleases();

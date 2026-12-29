@@ -46,6 +46,17 @@
   .bar { height: 10px; background: var(--barbg); border-radius: 99px; overflow: hidden; }
   .bar div { height: 100%; width: 0; background: var(--ok); transition: width .2s; }
   pre { margin: 0; background: var(--term); color: var(--link); border-radius: 10px; padding: 12px 14px; font: 13px/1.45 ui-monospace, Menlo, monospace; white-space: pre-wrap; max-height: 320px; overflow: auto; min-height: 90px; }
+  .mono { font-family: ui-monospace, Menlo, monospace; }
+  .tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--line); }
+  .tabs button { border: 0; border-bottom: 3px solid transparent; border-radius: 0; background: none; color: var(--mute); font-weight: 600; }
+  .tabs button[aria-selected="true"] { color: var(--ink); border-bottom-color: var(--ok); }
+  .panel { display: flex; flex-direction: column; gap: 12px; }
+  dialog { border: 1px solid var(--line); border-radius: 12px; padding: 20px; background: var(--card); color: var(--ink); max-width: min(520px, calc(100vw - 32px)); }
+  dialog::backdrop { background: rgb(0 0 0 / .5); }
+  dialog form { display: flex; flex-direction: column; gap: 14px; }
+  dl { display: grid; grid-template-columns: auto 1fr; gap: 6px 16px; margin: 0; }
+  dt { color: var(--mute); }
+  dd { margin: 0; font-weight: 600; overflow-wrap: anywhere; }
   .hidden { display: none !important; }
   .mute { color: var(--mute); font-weight: 400; }
 </style>
@@ -60,7 +71,28 @@
   <div id="noSerial" class="note warn hidden">This browser has no Web Serial. Use Chrome, Edge or Firefox 151+ on desktop, or Chrome on Android. Otherwise see <a href="https://github.com/dt267/MeshCore-Low-Power-Firmware#installation">manual install</a>.</div>
 
   <section>
-    <div><div class="step">Step 1</div><h1>Choose board and firmware</h1></div>
+    <div class="row between">
+      <h1>Connect your device</h1>
+      <button id="connectBtn" class="primary">Connect</button>
+    </div>
+    <p id="connectHint" class="mute" style="margin:0; white-space:pre-line"></p>
+    <div id="connMsg" class="note" role="status">Not connected.</div>
+    <div id="facts" class="facts hidden">
+      <div><small>Device</small><span id="fBoard"></span></div>
+      <div><small>Firmware</small><span id="fVer"></span></div>
+      <div><small>Chip</small><span id="fChip"></span></div>
+      <div><small>Flash size</small><span id="fFlash"></span></div>
+    </div>
+  </section>
+
+  <div class="tabs" role="tablist">
+    <button id="tabInstall" role="tab" aria-controls="panInstall" aria-selected="true">Install firmware</button>
+    <button id="tabConsole" role="tab" aria-controls="panConsole" aria-selected="false">Serial console</button>
+  </div>
+
+  <div id="panInstall" class="panel" role="tabpanel" aria-labelledby="tabInstall">
+  <section>
+    <div><div class="step">Step 1</div><h2>Choose board and firmware</h2></div>
     <label><b>Board</b> <select id="boards"></select></label>
     <div><b>Firmware</b></div>
     <div id="roles" class="row"></div>
@@ -73,22 +105,9 @@
     <div id="modeNote" class="note"></div>
   </section>
 
-  <section>
-    <div class="row between">
-      <div><div class="step">Step 2</div><h2>Connect your device</h2></div>
-      <button id="connectBtn" class="primary">Connect</button>
-    </div>
-    <p id="connectHint" class="mute" style="margin:0"></p>
-    <div id="facts" class="facts hidden">
-      <div><small>Chip</small><span id="fChip"></span></div>
-      <div><small>Flash size</small><span id="fFlash"></span></div>
-      <div><small>Firmware at 0x10000</small><span id="fApp"></span></div>
-    </div>
-  </section>
-
   <section id="netSec">
-    <div><div class="step" id="netStep">Step 3 · Full install only</div><h2>LoRa network</h2></div>
-    <p class="mute" style="margin:0">Applied automatically after install. Leave on "Keep firmware defaults" to skip.</p>
+    <div><div class="step" id="netStep">Step 2 · Full install only</div><h2>LoRa network</h2></div>
+    <p class="mute" style="margin:0">Choose the one your local mesh uses. You can also set it later in the app.</p>
     <div class="row" style="gap:16px; align-items:flex-end">
       <label>Preset <select id="preset"></select></label>
       <label>Frequency (MHz) <input id="freq" inputmode="decimal" size="9"></label>
@@ -101,7 +120,7 @@
 
   <section>
     <div class="row between">
-      <div><div class="step" id="installStep">Step 4</div><h2>Install</h2></div>
+      <div><div class="step" id="installStep">Step 3</div><h2>Install</h2></div>
       <button id="installBtn" class="go" disabled>Install</button>
     </div>
     <div class="bar"><div id="bar"></div></div>
@@ -109,8 +128,44 @@
     <div id="retryRow" class="row hidden"><button id="retryBtn" class="primary">Reconnect and apply settings</button><span class="mute">Press RESET on the device first.</span></div>
     <pre id="log">Ready.</pre>
   </section>
+  </div>
 
-  <p class="mute" style="margin:0; font-size:13px">Release files are fetched from GitHub when you install. Your own files never leave your computer.</p>
+  <div id="panConsole" class="panel hidden" role="tabpanel" aria-labelledby="tabConsole">
+  <section>
+    <h2>Commands</h2>
+    <pre id="con" aria-label="Console output"></pre>
+    <form id="conForm" class="row">
+      <input id="conIn" class="mono" style="flex:1" placeholder="Type a command, for example: help" aria-label="Command" autocomplete="off" autocapitalize="off" spellcheck="false" disabled>
+      <button id="conBtn" class="primary" disabled>Send</button>
+    </form>
+  </section>
+
+  <section id="bkpBox">
+    <h2>Backup and restore</h2>
+    <p class="mute" style="margin:0">Save your identity, contacts, channels and settings to a file, or load them back. Keep the file private: it holds your private key and passwords.</p>
+    <div class="row">
+      <button id="bkpBtn" class="primary" disabled>Backup</button>
+      <button id="rstBtn" disabled>Restore</button>
+      <input id="rstFile" type="file" accept=".json" class="hidden">
+    </div>
+    <div class="bar"><div id="bkpBar"></div></div>
+    <div id="bkpMsg" class="mute" role="status"></div>
+  </section>
+  </div>
+
+  <p class="mute" style="margin:0; font-size:13px">Your files and backups stay on your computer.</p>
+
+  <dialog id="rstDlg" aria-labelledby="rstTitle">
+    <form method="dialog">
+      <h2 id="rstTitle"></h2>
+      <dl id="rstRows"></dl>
+      <p id="rstText" class="note" style="margin:0"></p>
+      <div class="row" style="justify-content:flex-end">
+        <button id="rstNo" value="no">Cancel</button>
+        <button id="rstYes" value="yes" class="go">Restore</button>
+      </div>
+    </form>
+  </dialog>
 </main>
 <script type="module" src="app.js"></script>
 </body>
