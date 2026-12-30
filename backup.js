@@ -132,6 +132,12 @@ export function sameDevice(a, b) {
   return a.usbVendorId === b.usbVendorId && (a.usbProductId === b.usbProductId || NRF_VIDS.includes(a.usbVendorId));
 }
 
+// On the EoRa HUB (CH340) RTS is wired straight to RESET, and opening a port asserts it.
+export async function openFirmware(port, options = {}) {
+  await port.open({ baudRate: 115200, ...options });
+  if (port.getInfo().usbVendorId === 0x1A86) await port.setSignals({ dataTerminalReady: false, requestToSend: false }).catch(() => {});
+}
+
 // Finds the port again after a restart and waits until the firmware answers, or null once o.stop is set.
 // nagMs: a device that restarts on its own gets that long before onSilent asks for a RESET.
 export async function openLink(port, onSilent, { waitMs = Infinity, nagMs = 0, o = {} } = {}) {
@@ -141,7 +147,7 @@ export async function openLink(port, onSilent, { waitMs = Infinity, nagMs = 0, o
     let link = null;
     for (const p of new Set([port, ...(await navigator.serial.getPorts())])) {
       if (!sameDevice(info, p.getInfo())) continue;
-      try { await p.open({ baudRate: 115200, bufferSize: 65536 }); link = new Link(p); break; } catch (_) {}
+      try { await openFirmware(p, { bufferSize: 65536 }); link = new Link(p); break; } catch (_) {}
     }
     const nag = () => { if (!told && !o.stop && Date.now() - from >= nagMs) { onSilent(); told = true; } };
     if (link) {

@@ -2,7 +2,7 @@ import { ESPLoader, Transport } from "./vendor/esptool-js-0.7.1.js";
 import { BOARDS, PRESETS, boardsReported } from "./boards.js";
 import { md5hex } from "./md5.js";
 import { readDfuPackage, touch1200, dfuFlash } from "./nrfdfu.js";
-import { openLink, sameDevice, readBackup, writeBackup, backupKind, backupFits } from "./backup.js";
+import { openLink, openFirmware, sameDevice, readBackup, writeBackup, backupKind, backupFits } from "./backup.js";
 
 const REPO = "dt267/MeshCore-Low-Power-Firmware";
 const APP_ADDR = 0x10000;
@@ -604,7 +604,7 @@ async function openRebootedPort(ask) {
   for (let t = 0; t < 40; t++) {
     for (const p of await navigator.serial.getPorts()) {
       if (sameDevice(info, p.getInfo())) {
-        try { await p.open({ baudRate: 115200 }); return p; } catch (_) {}
+        try { await openFirmware(p); return p; } catch (_) {}
       }
     }
     await sleep(250);
@@ -619,7 +619,7 @@ async function applySettings(cmds, ask, bootMs) {
   st.pendingCmds = cmds; st.pendingBootMs = bootMs;
   log("Waiting for the device to boot…");
   let port = await openRebootedPort(ask);
-  if (port && ask) await port.open({ baudRate: 115200 });
+  if (port && ask) await openFirmware(port);
   if (!port) return needRetry("The port did not come back.");
   st.port = port;
   const reader = port.readable.getReader();
