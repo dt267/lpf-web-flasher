@@ -766,6 +766,7 @@ function saveBackup({ text, data }) {
 
 $("conForm").onsubmit = conSend;
 $("conIn").onkeydown = conKey;
+$("conClear").onclick = () => { $("con").textContent = ""; $("conIn").focus(); };
 const deviceName = (tag, firmware) => {
   const b = Object.keys(BOARDS).find((k) => isDevice(k, tag));
   return `${b ? BOARDS[b].name : tag}, ${firmware === "companion" ? ROLES.companion_radio : ROLES[firmware] || firmware}`;
