@@ -139,7 +139,6 @@ function render() {
 
   const full = st.mode === "full";
   $("netSec").classList.toggle("hidden", !nrf && !full);
-  $("netStep").textContent = nrf ? "Step 2" : "Step 2 · Full install only";
   $("installStep").textContent = nrf || full ? "Step 3" : "Step 2";
 
   const asset = pickAsset();
@@ -167,8 +166,10 @@ function render() {
   }
 
   const btn = $("installBtn");
-  const label = st.ownFile ? st.ownFile.name : asset?.name;
-  btn.textContent = label ? `Install ${label}` : "Install";
+  // Not the name of a release file: "_merged" would read as an erase in an Update too.
+  const label = st.ownFile ? st.ownFile.name : asset && st.release.title;
+  const verb = nrf ? "Install" : full ? "Erase and install" : st.ownFile ? "Update with" : "Update to";
+  btn.textContent = label ? `${verb} ${label}` : "Install";
   btn.disabled = !st.port || !label || ownFileClash() || !!st.busy;
   $("connectBtn").textContent = st.port ? "Disconnect" : "Connect";
   $("connectBtn").disabled = !!st.busy;
